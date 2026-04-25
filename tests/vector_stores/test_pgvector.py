@@ -58,10 +58,106 @@ class TestPGVector(unittest.TestCase):
             conninfo="postgresql://test_user:test_pass@localhost:5432/test_db",
             min_size=1,
             max_size=4,
-            open=True,
+            open=False,
         )
+        self.mock_pool_psycopg.open.assert_called_once_with(wait=False)
         self.assertEqual(pgvector.collection_name, "test_collection")
         self.assertEqual(pgvector.embedding_model_dims, 3)
+
+    @patch('mem0.vector_stores.pgvector.PSYCOPG_VERSION', 3)
+    @patch('mem0.vector_stores.pgvector.ConnectionPool')
+    def test_init_does_not_eagerly_open_pool_psycopg3(self, mock_psycopg_pool):
+        """Regression for #3950: pool must not block on connection acquisition in __init__.
+
+        psycopg_pool with open=True warms up min_size connections synchronously, which
+        triggers DNS retry storms under Docker Compose lifespan startup. The fix passes
+        open=False and calls open(wait=False) so warm-up happens in the background.
+        """
+        mock_psycopg_pool.return_value = self.mock_pool_psycopg
+        self.mock_cursor.fetchall.return_value = []
+
+        PGVector(
+            dbname="test_db",
+            collection_name="test_collection",
+            embedding_model_dims=3,
+            user="test_user",
+            password="test_pass",
+            host="localhost",
+            port=5432,
+            diskann=False,
+            hnsw=False,
+            minconn=1,
+            maxconn=4,
+        )
+
+        _, kwargs = mock_psycopg_pool.call_args
+        self.assertIs(kwargs.get("open"), False)
+        self.mock_pool_psycopg.open.assert_called_once_with(wait=False)
+
+    @patch('mem0.vector_stores.pgvector.PSYCOPG_VERSION', 3)
+    @patch('mem0.vector_stores.pgvector.ConnectionPool')
+    @patch.object(PGVector, '_get_cursor')
+    def test_init_does_not_touch_database_3950(self, mock_get_cursor, mock_connection_pool):
+        """Regression for #3950: __init__ must not perform any DB I/O.
+
+        The original code called list_cols() and create_col() inside __init__, which
+        blocks on pool.connection() for up to the pool's timeout (30s default) when
+        networking isn't ready yet. The fix defers the bootstrap to the first query.
+        """
+        mock_connection_pool.return_value = self.mock_pool_psycopg
+        mock_get_cursor.return_value.__enter__.return_value = self.mock_cursor
+        mock_get_cursor.return_value.__exit__.return_value = None
+
+        pgvector = PGVector(
+            dbname="test_db",
+            collection_name="test_collection",
+            embedding_model_dims=3,
+            user="test_user",
+            password="test_pass",
+            host="localhost",
+            port=5432,
+            diskann=False,
+            hnsw=False,
+        )
+
+        mock_get_cursor.assert_not_called()
+        self.assertFalse(pgvector._collection_initialized)
+
+    @patch('mem0.vector_stores.pgvector.PSYCOPG_VERSION', 3)
+    @patch('mem0.vector_stores.pgvector.ConnectionPool')
+    @patch.object(PGVector, '_get_cursor')
+    def test_lazy_bootstrap_runs_on_first_query(self, mock_get_cursor, mock_connection_pool):
+        """First public method call should trigger create_col exactly once."""
+        mock_connection_pool.return_value = self.mock_pool_psycopg
+        mock_get_cursor.return_value.__enter__.return_value = self.mock_cursor
+        mock_get_cursor.return_value.__exit__.return_value = None
+        self.mock_cursor.fetchall.return_value = []
+
+        pgvector = PGVector(
+            dbname="test_db",
+            collection_name="test_collection",
+            embedding_model_dims=3,
+            user="test_user",
+            password="test_pass",
+            host="localhost",
+            port=5432,
+            diskann=False,
+            hnsw=False,
+        )
+
+        self.assertFalse(pgvector._collection_initialized)
+        pgvector.search("q", [0.1, 0.2, 0.3], top_k=1)
+        self.assertTrue(pgvector._collection_initialized)
+
+        create_table_calls = [c for c in self.mock_cursor.execute.call_args_list
+                              if "CREATE TABLE IF NOT EXISTS test_collection" in str(c)]
+        self.assertEqual(len(create_table_calls), 1)
+
+        # Subsequent calls must not re-bootstrap.
+        pgvector.search("q2", [0.4, 0.5, 0.6], top_k=1)
+        create_table_calls = [c for c in self.mock_cursor.execute.call_args_list
+                              if "CREATE TABLE IF NOT EXISTS test_collection" in str(c)]
+        self.assertEqual(len(create_table_calls), 1)
 
     @patch('mem0.vector_stores.pgvector.PSYCOPG_VERSION', 2)
     @patch('mem0.vector_stores.pgvector.ConnectionPool')
@@ -101,13 +197,13 @@ class TestPGVector(unittest.TestCase):
         # Set up mock pool and cursor
         mock_pool = MagicMock()
         mock_connection_pool.return_value = mock_pool
-        
+
         # Configure the _get_cursor mock to return our mock cursor
         mock_get_cursor.return_value.__enter__.return_value = self.mock_cursor
         mock_get_cursor.return_value.__exit__.return_value = None
-        
+
         self.mock_cursor.fetchall.return_value = []  # No existing collections
-        
+
         pgvector = PGVector(
             dbname="test_db",
             collection_name="test_collection",
@@ -121,7 +217,9 @@ class TestPGVector(unittest.TestCase):
             minconn=1,
             maxconn=4
         )
-        
+        # Bootstrap is now lazy; trigger it explicitly to test the create_col path.
+        pgvector.create_col()
+
         # Verify the _get_cursor context manager was called
         mock_get_cursor.assert_called()
 
@@ -170,6 +268,8 @@ class TestPGVector(unittest.TestCase):
             maxconn=4,
             connection_pool=explicit_pool
         )
+        # Bootstrap is now lazy; trigger it explicitly to test the create_col path.
+        pgvector.create_col()
 
         # Verify the _get_cursor context manager was called
         mock_get_cursor.assert_called()
@@ -179,7 +279,7 @@ class TestPGVector(unittest.TestCase):
 
         # Verify vector extension and table creation
         self.mock_cursor.execute.assert_any_call("CREATE EXTENSION IF NOT EXISTS vector")
-        table_creation_calls = [call for call in self.mock_cursor.execute.call_args_list 
+        table_creation_calls = [call for call in self.mock_cursor.execute.call_args_list
                               if "CREATE TABLE IF NOT EXISTS test_collection" in str(call)]
         self.assertTrue(len(table_creation_calls) > 0)
 
@@ -224,6 +324,8 @@ class TestPGVector(unittest.TestCase):
             maxconn=4,
             connection_pool=explicit_pool
         )
+        # Bootstrap is now lazy; trigger it explicitly to test the create_col path.
+        pgvector.create_col()
 
         # Verify the _get_cursor context manager was called
         mock_get_cursor.assert_called()
@@ -250,13 +352,13 @@ class TestPGVector(unittest.TestCase):
         # Set up mock pool and cursor
         mock_pool = MagicMock()
         mock_connection_pool.return_value = mock_pool
-        
+
         # Configure the _get_cursor mock to return our mock cursor
         mock_get_cursor.return_value.__enter__.return_value = self.mock_cursor
         mock_get_cursor.return_value.__exit__.return_value = None
-        
+
         self.mock_cursor.fetchall.return_value = []  # No existing collections
-        
+
         pgvector = PGVector(
             dbname="test_db",
             collection_name="test_collection",
@@ -270,7 +372,9 @@ class TestPGVector(unittest.TestCase):
             minconn=1,
             maxconn=4
         )
-        
+        # Bootstrap is now lazy; trigger it explicitly to test the create_col path.
+        pgvector.create_col()
+
         # Verify the _get_cursor context manager was called
         mock_get_cursor.assert_called()
         
@@ -940,13 +1044,15 @@ class TestPGVector(unittest.TestCase):
         )
         
         info = pgvector.col_info()
-        
+
         # Verify the _get_cursor context manager was called
         mock_get_cursor.assert_called()
-        
-        # Verify col_info query was executed
-        info_calls = [call for call in self.mock_cursor.execute.call_args_list 
-                     if "SELECT table_name" in str(call)]
+
+        # Verify col_info query was executed (use a pattern unique to col_info SQL,
+        # not list_cols — the previous "SELECT table_name" pattern was coincidentally
+        # matching list_cols when it ran during __init__).
+        info_calls = [call for call in self.mock_cursor.execute.call_args_list
+                     if "pg_total_relation_size" in str(call)]
         self.assertTrue(len(info_calls) > 0)
         
         # Verify result
@@ -985,13 +1091,15 @@ class TestPGVector(unittest.TestCase):
         )
         
         info = pgvector.col_info()
-        
+
         # Verify the _get_cursor context manager was called
         mock_get_cursor.assert_called()
-        
-        # Verify col_info query was executed
-        info_calls = [call for call in self.mock_cursor.execute.call_args_list 
-                     if "SELECT table_name" in str(call)]
+
+        # Verify col_info query was executed (use a pattern unique to col_info SQL,
+        # not list_cols — the previous "SELECT table_name" pattern was coincidentally
+        # matching list_cols when it ran during __init__).
+        info_calls = [call for call in self.mock_cursor.execute.call_args_list
+                     if "pg_total_relation_size" in str(call)]
         self.assertTrue(len(info_calls) > 0)
         
         # Verify result
@@ -2085,8 +2193,9 @@ class TestPGVector(unittest.TestCase):
             conninfo=expected_conn_string,
             min_size=1,
             max_size=4,
-            open=True
+            open=False
         )
+        mock_pool.open.assert_called_once_with(wait=False)
         self.assertEqual(pgvector.collection_name, "test_collection")
         self.assertEqual(pgvector.embedding_model_dims, 3)
 
@@ -2121,7 +2230,9 @@ class TestPGVector(unittest.TestCase):
             minconn=1,
             maxconn=4
         )
-        
+        # Bootstrap is now lazy; trigger it explicitly to test the create_col path.
+        pgvector.create_col()
+
         # Verify DiskANN index creation query was executed
         diskann_calls = [call for call in self.mock_cursor.execute.call_args_list 
                         if "USING diskann" in str(call)]
@@ -2158,7 +2269,9 @@ class TestPGVector(unittest.TestCase):
             minconn=1,
             maxconn=4
         )
-        
+        # Bootstrap is now lazy; trigger it explicitly to test the create_col path.
+        pgvector.create_col()
+
         # Verify HNSW index creation query was executed
         hnsw_calls = [call for call in self.mock_cursor.execute.call_args_list 
                      if "USING hnsw" in str(call)]

@@ -78,6 +78,8 @@ class PGVector(VectorStoreBase):
         self.use_hnsw = hnsw
         self.embedding_model_dims = embedding_model_dims
         self.connection_pool = None
+        # Bootstrap (collection check + create) is deferred to first query (#3950).
+        self._collection_initialized = False
 
         # Connection setup with priority: connection_pool > connection_string > individual parameters
         if connection_pool is not None:
@@ -100,15 +102,30 @@ class PGVector(VectorStoreBase):
         
         if self.connection_pool is None:
             if PSYCOPG_VERSION == 3:
-                # psycopg3 ConnectionPool
-                self.connection_pool = ConnectionPool(conninfo=connection_string, min_size=minconn, max_size=maxconn, open=True)
+                # Lazy open: open=True blocks __init__ while psycopg_pool retries DNS for
+                # up to reconnect_timeout (5 min) when networking isn't ready yet (#3950).
+                self.connection_pool = ConnectionPool(
+                    conninfo=connection_string, min_size=minconn, max_size=maxconn, open=False
+                )
+                self.connection_pool.open(wait=False)
             else:
                 # psycopg2 ThreadedConnectionPool
                 self.connection_pool = ConnectionPool(minconn=minconn, maxconn=maxconn, dsn=connection_string)
 
-        collections = self.list_cols()
-        if collection_name not in collections:
-            self.create_col()
+    def _ensure_collection(self) -> None:
+        """Create the collection on first use.
+
+        Originally __init__ called list_cols() + create_col() upfront, but pool.connection()
+        blocks for up to the pool's timeout (30s default) when networking isn't ready yet —
+        the Docker Compose lifespan failure mode in #3950. The list_cols round-trip is
+        unnecessary because create_col is fully idempotent (CREATE … IF NOT EXISTS for the
+        table and every index). Concurrent first calls from multiple threads are safe for
+        the same reason; the worst case is two harmless idempotent CREATE statements.
+        """
+        if self._collection_initialized:
+            return
+        self.create_col()
+        self._collection_initialized = True
 
     @contextmanager
     def _get_cursor(self, commit: bool = False):
@@ -188,6 +205,7 @@ class PGVector(VectorStoreBase):
             )
 
     def insert(self, vectors: list[list[float]], payloads=None, ids=None) -> None:
+        self._ensure_collection()
         logger.info(f"Inserting {len(vectors)} vectors into collection {self.collection_name}")
         json_payloads = [json.dumps(payload) for payload in payloads]
 
@@ -225,6 +243,7 @@ class PGVector(VectorStoreBase):
         Returns:
             list: Search results.
         """
+        self._ensure_collection()
         filter_conditions = []
         filter_params = []
 
@@ -262,6 +281,7 @@ class PGVector(VectorStoreBase):
         Returns:
             List[OutputData]: Search results ranked by text relevance.
         """
+        self._ensure_collection()
         filter_conditions = []
         filter_params = []
 
@@ -301,6 +321,7 @@ class PGVector(VectorStoreBase):
         Args:
             vector_id (str): ID of the vector to delete.
         """
+        self._ensure_collection()
         with self._get_cursor(commit=True) as cur:
             cur.execute(f"DELETE FROM {self.collection_name} WHERE id = %s", (vector_id,))
 
@@ -318,6 +339,7 @@ class PGVector(VectorStoreBase):
             vector (List[float], optional): Updated vector.
             payload (Dict, optional): Updated payload.
         """
+        self._ensure_collection()
         with self._get_cursor(commit=True) as cur:
             if vector:
                cur.execute(
@@ -350,6 +372,7 @@ class PGVector(VectorStoreBase):
         Returns:
             OutputData: Retrieved vector.
         """
+        self._ensure_collection()
         with self._get_cursor() as cur:
             cur.execute(
                 f"SELECT id, vector, payload FROM {self.collection_name} WHERE id = %s",
@@ -383,6 +406,7 @@ class PGVector(VectorStoreBase):
         Returns:
             Dict[str, Any]: Collection information.
         """
+        self._ensure_collection()
         with self._get_cursor() as cur:
             cur.execute(
                 f"""
@@ -413,6 +437,7 @@ class PGVector(VectorStoreBase):
         Returns:
             List[OutputData]: List of vectors.
         """
+        self._ensure_collection()
         filter_conditions = []
         filter_params = []
 
@@ -453,3 +478,4 @@ class PGVector(VectorStoreBase):
         logger.warning(f"Resetting index {self.collection_name}...")
         self.delete_col()
         self.create_col()
+        self._collection_initialized = True
